@@ -331,7 +331,12 @@ private:
 
 class NdiReceiver final : public IReceiver {
 public:
-	NdiReceiver(const NDIlib_v6 *ndi, NDIlib_recv_instance_t instance) : ndi_(ndi), instance_(instance) {}
+	NdiReceiver(const NDIlib_v6 *ndi, NDIlib_recv_instance_t instance, bool want_audio)
+		: ndi_(ndi),
+		  instance_(instance),
+		  want_audio_(want_audio)
+	{
+	}
 
 	~NdiReceiver() override
 	{
@@ -345,7 +350,10 @@ public:
 		audio_ = {};
 		metadata_ = {};
 
-		const NDIlib_frame_type_e type = ndi_->recv_capture_v3(instance_, &video_, &audio_, &metadata_,
+		// A null audio pointer tells the runtime not to hand audio over at all, which
+		// spares a wake-up and a free per audio frame nobody wants.
+		const NDIlib_frame_type_e type = ndi_->recv_capture_v3(instance_, &video_,
+								       want_audio_ ? &audio_ : nullptr, &metadata_,
 								       static_cast<uint32_t>(timeout_ms));
 
 		switch (type) {
@@ -455,6 +463,7 @@ protected:
 private:
 	const NDIlib_v6 *ndi_ = nullptr;
 	NDIlib_recv_instance_t instance_ = nullptr;
+	bool want_audio_ = true;
 
 	// Owned by the receiver rather than by CapturedFrame: NDI frees by pointer to the
 	// original struct, so the struct has to outlive the borrow.
@@ -634,7 +643,7 @@ public:
 			return nullptr;
 		}
 
-		return std::make_unique<NdiReceiver>(ndi_, instance);
+		return std::make_unique<NdiReceiver>(ndi_, instance, config.want_audio);
 	}
 
 	std::unique_ptr<ISender> create_sender(const SenderConfig &config) override

@@ -122,6 +122,11 @@ void SenderSession::stop()
 	if (!running_.exchange(false))
 		return;
 
+	// Taken and dropped so the send thread is either before its predicate check, and sees
+	// the flag, or already waiting, and gets the notify - never in between.
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+	}
 	wake_.notify_all();
 	if (thread_.joinable())
 		thread_.join();
@@ -190,9 +195,12 @@ void SenderSession::push_video(const VideoFrame &frame)
 	const uint32_t chroma_rows = nv12 ? (frame.height + 1) / 2 : 0;
 	const size_t bytes = luma_bytes + static_cast<size_t>(stride) * chroma_rows;
 
+	// The copy is megabytes, so it happens outside the lock: holding it would stall the
+	// audio thread's push and the send thread's pop for the length of a memcpy.
 	std::unique_lock<std::mutex> lock(mutex_);
-
 	Slot slot = take_free(video_pool_);
+	lock.unlock();
+
 	slot.video = frame;
 	slot.data.resize(bytes);
 	memcpy(slot.data.data(), frame.data[0], luma_bytes);
@@ -213,6 +221,7 @@ void SenderSession::push_video(const VideoFrame &frame)
 		copy_plane(slot.video.data[1], stride, frame.data[1], frame.linesize[1], chroma_rows);
 	}
 
+	lock.lock();
 	while (video_queue_.size() >= kMaxVideoQueue) {
 		recycle(video_pool_, std::move(video_queue_.front()));
 		video_queue_.pop_front();
@@ -232,23 +241,26 @@ void SenderSession::push_audio(const AudioFrame &frame)
 	const size_t plane_bytes = static_cast<size_t>(frame.frames) * sizeof(float);
 	const size_t bytes = plane_bytes * frame.channels;
 
-	std::unique_lock<std::mutex> lock(mutex_);
+	for (uint32_t channel = 0; channel < frame.channels; ++channel) {
+		if (!frame.data[channel])
+			return;
+	}
 
+	std::unique_lock<std::mutex> lock(mutex_);
 	Slot slot = take_free(audio_pool_);
+	lock.unlock();
+
 	slot.audio = frame;
 	slot.data.resize(bytes);
 
 	// Packed back to back, which is exactly the contiguous planar layout the backends
 	// describe with a channel stride.
 	for (uint32_t channel = 0; channel < frame.channels; ++channel) {
-		if (!frame.data[channel])
-			return;
-		memcpy(slot.data.data() + plane_bytes * channel, frame.data[channel], plane_bytes);
+		slot.audio.data[channel] = slot.data.data() + plane_bytes * channel;
+		memcpy(slot.audio.data[channel], frame.data[channel], plane_bytes);
 	}
 
-	for (uint32_t channel = 0; channel < frame.channels; ++channel)
-		slot.audio.data[channel] = slot.data.data() + plane_bytes * channel;
-
+	lock.lock();
 	while (audio_queue_.size() >= kMaxAudioQueue) {
 		recycle(audio_pool_, std::move(audio_queue_.front()));
 		audio_queue_.pop_front();
@@ -285,7 +297,9 @@ void SenderSession::run()
 
 		{
 			std::unique_lock<std::mutex> lock(mutex_);
-			wake_.wait_for(lock, std::chrono::milliseconds(50), [this] {
+			// Work wakes this at once; the timeout only paces the poll below, so an
+			// idle sender wakes no more often than it polls.
+			wake_.wait_for(lock, std::chrono::nanoseconds(kPollIntervalNs), [this] {
 				return !running_.load(std::memory_order_acquire) || !audio_queue_.empty() ||
 				       !video_queue_.empty();
 			});

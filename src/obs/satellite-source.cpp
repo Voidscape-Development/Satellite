@@ -23,8 +23,12 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 #include "transport/transport.hpp"
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdio>
+#include <cstring>
 #include <memory>
+#include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 
@@ -41,6 +45,19 @@ constexpr const char *kSettingSource = "source";
 constexpr const char *kSettingQuality = "quality";
 constexpr const char *kSettingAudio = "audio";
 constexpr const char *kSettingAlpha = "alpha";
+constexpr const char *kSettingHidden = "hidden_behavior";
+
+/// What a source does while OBS is not showing it anywhere - not on program, not in the
+/// Studio Mode preview, not in a projector or the multiview.
+enum class HiddenBehavior {
+	/// Keep receiving at full quality, so the picture is there the instant it is shown.
+	Keep,
+	/// Drop to the low bandwidth preview feed: far less to receive and decode, and still
+	/// a picture while the full feed reconnects.
+	LowBandwidth,
+	/// Disconnect outright. Costs nothing, and takes a moment to come back when shown.
+	Disconnect,
+};
 
 struct SourceContext {
 	obs_source_t *source = nullptr;
@@ -50,46 +67,55 @@ struct SourceContext {
 	Quality quality = Quality::Default;
 	bool want_audio = true;
 	bool want_alpha = false;
+	HiddenBehavior hidden = HiddenBehavior::Keep;
 
-	std::unique_ptr<IReceiver> receiver;
+	// The receive thread owns the receiver outright: it builds it, uses it and replaces
+	// it. OBS's threads only set the flags below and wake it, so showing or hiding a
+	// source never makes the graphics thread wait on a network teardown.
 	std::thread thread;
 	std::atomic<bool> running{false};
 	uint64_t feed_id = 0;
 
-	// Outbound tally. OBS calls activate/deactivate when a source goes on and off program,
-	// and show/hide when it becomes visible anywhere - which includes the Studio Mode
-	// preview. Tracking both is how a remote camera learns it is live in this OBS, and it
-	// is event-driven, so nothing has to walk the scene graph on a timer.
+	std::mutex wake_mutex;
+	std::condition_variable wake;
+
+	// OBS calls activate/deactivate when a source goes on and off program, and show/hide
+	// when it becomes visible anywhere - which includes the Studio Mode preview. Tracking
+	// both is how a remote camera learns it is live in this OBS, and it is event-driven,
+	// so nothing has to walk the scene graph on a timer.
 	std::atomic<bool> on_program{false};
 	std::atomic<bool> on_preview{false};
 };
 
-/// Pushes this source's program/preview state upstream to whoever is sending to us.
-void publish_tally(SourceContext *context)
+/// The quality to receive at right now, or nothing when the source should be disconnected.
+std::optional<Quality> wanted_quality(const SourceContext *context)
 {
-	if (!context->receiver)
-		return;
+	const bool visible = context->on_preview.load(std::memory_order_acquire) ||
+			     context->on_program.load(std::memory_order_acquire);
 
-	Tally tally;
-	tally.program = context->on_program.load(std::memory_order_acquire);
+	if (visible || context->hidden == HiddenBehavior::Keep)
+		return context->quality;
+	if (context->hidden == HiddenBehavior::Disconnect)
+		return std::nullopt;
+	return context->quality == Quality::AudioOnly ? Quality::AudioOnly : Quality::PreviewOnly;
+}
 
-	// "Showing but not active" is the Studio Mode preview. A source on program is also
-	// showing, so without this a live source would report both at once.
-	tally.preview = context->on_preview.load(std::memory_order_acquire) && !tally.program;
-
-	context->receiver->set_tally(tally);
-
-	if (context->feed_id)
-		FeedRegistry::instance().set_tally(context->feed_id, tally);
+/// Gets the receive thread to look at the flags again. The lock is taken and dropped so the
+/// thread is either before its check, and sees the change, or waiting, and gets the notify.
+void wake_receiver(SourceContext *context)
+{
+	{
+		std::lock_guard<std::mutex> lock(context->wake_mutex);
+	}
+	context->wake.notify_all();
 }
 
 void stop_receiving(SourceContext *context)
 {
 	context->running.store(false, std::memory_order_release);
+	wake_receiver(context);
 	if (context->thread.joinable())
 		context->thread.join();
-
-	context->receiver.reset();
 
 	if (context->feed_id) {
 		FeedRegistry::instance().unregister_feed(context->feed_id);
@@ -213,18 +239,84 @@ void publish_stats(SourceContext *context, const FeedStats &stats, bool connecte
 	registry.set_state(context->feed_id, connected ? FeedState::Connected : FeedState::Connecting);
 }
 
+/// Builds the receiver for the quality the source should be at right now.
+std::unique_ptr<IReceiver> connect(SourceContext *context, Quality quality)
+{
+	ReceiverConfig config;
+	config.address = context->address;
+	config.quality = quality;
+	config.want_video = quality != Quality::AudioOnly;
+	config.want_audio = context->want_audio;
+	config.want_alpha = context->want_alpha;
+
+	std::unique_ptr<IReceiver> receiver = backend_for(context->protocol)->create_receiver(config);
+	if (!receiver)
+		obs_log(LOG_WARNING, "could not create %s receiver for '%s'", protocol_display_name(context->protocol),
+			context->address.c_str());
+	return receiver;
+}
+
 void receive_loop(SourceContext *context)
 {
+	FeedRegistry &registry = FeedRegistry::instance();
+
+	std::unique_ptr<IReceiver> receiver;
+	// What the receiver was last built for. Nothing, to begin with.
+	std::optional<Quality> active;
+	Tally sent_tally;
+
 	// A CapturedFrame is borrowed, not owned: OMT keeps frame data valid only until the
 	// next omt_receive() on the same instance and frame type, and NDI needs an explicit
 	// free. obs_source_output_video/_audio both copy, so the frame must be released before
 	// the next capture - which is what letting it leave scope each iteration does.
+	// The format strings are only built when these change, not once per frame.
 	uint64_t last_stats_ns = 0;
-	std::string last_video_format;
-	std::string last_audio_format;
+	VideoFrame last_video;
+	AudioFrame last_audio;
 
 	while (context->running.load(std::memory_order_acquire)) {
-		CapturedFrame frame = context->receiver->capture(kCaptureTimeoutMs);
+		const std::optional<Quality> wanted = wanted_quality(context);
+		if (wanted != active) {
+			active = wanted;
+			receiver.reset();
+			receiver = wanted ? connect(context, *wanted) : nullptr;
+			sent_tally = {};
+
+			// Blank rather than frozen on a frame from before the source was hidden.
+			if (!wanted)
+				obs_source_output_video(context->source, nullptr);
+
+			registry.update_stats(context->feed_id, {});
+			registry.set_tally(context->feed_id, {});
+			registry.set_state(context->feed_id, receiver ? FeedState::Connecting
+							     : wanted ? FeedState::Error
+								      : FeedState::Idle);
+		}
+
+		if (!receiver) {
+			// Disconnected while hidden, or the connection could not be made: nothing
+			// to do until the source is shown, hidden or stopped.
+			std::unique_lock<std::mutex> lock(context->wake_mutex);
+			context->wake.wait(lock, [&] {
+				return !context->running.load(std::memory_order_acquire) ||
+				       wanted_quality(context) != active;
+			});
+			continue;
+		}
+
+		// Tells whoever is sending to us whether this OBS has them live. "Showing but
+		// not active" is the Studio Mode preview; a source on program is also showing,
+		// so without the second test a live source would report both at once.
+		Tally tally;
+		tally.program = context->on_program.load(std::memory_order_acquire);
+		tally.preview = context->on_preview.load(std::memory_order_acquire) && !tally.program;
+		if (tally != sent_tally) {
+			receiver->set_tally(tally);
+			registry.set_tally(context->feed_id, tally);
+			sent_tally = tally;
+		}
+
+		CapturedFrame frame = receiver->capture(kCaptureTimeoutMs);
 
 		switch (frame.type()) {
 		case FrameType::Video: {
@@ -235,10 +327,13 @@ void receive_loop(SourceContext *context)
 
 			publish_video(context, frame.video);
 
-			std::string format = describe_video(frame.video);
-			if (format != last_video_format) {
-				FeedRegistry::instance().set_video_format(context->feed_id, format);
-				last_video_format = std::move(format);
+			const VideoFrame &video = frame.video;
+			if (video.width != last_video.width || video.height != last_video.height ||
+			    video.format != last_video.format || video.interlaced != last_video.interlaced ||
+			    video.framerate_num != last_video.framerate_num ||
+			    video.framerate_den != last_video.framerate_den) {
+				FeedRegistry::instance().set_video_format(context->feed_id, describe_video(video));
+				last_video = video;
 			}
 			break;
 		}
@@ -249,10 +344,11 @@ void receive_loop(SourceContext *context)
 
 			publish_audio(context, frame.audio);
 
-			std::string format = describe_audio(frame.audio);
-			if (format != last_audio_format) {
-				FeedRegistry::instance().set_audio_format(context->feed_id, format);
-				last_audio_format = std::move(format);
+			if (frame.audio.sample_rate != last_audio.sample_rate ||
+			    frame.audio.channels != last_audio.channels) {
+				FeedRegistry::instance().set_audio_format(context->feed_id,
+									  describe_audio(frame.audio));
+				last_audio = frame.audio;
 			}
 			break;
 		}
@@ -266,7 +362,7 @@ void receive_loop(SourceContext *context)
 		// throttled to roughly the dock's own refresh rate rather than run per frame.
 		const uint64_t now = os_gettime_ns();
 		if (now - last_stats_ns >= 500000000ULL) {
-			publish_stats(context, context->receiver->stats(), context->receiver->connected());
+			publish_stats(context, receiver->stats(), receiver->connected());
 			last_stats_ns = now;
 		}
 	}
@@ -285,57 +381,39 @@ void start_receiving(SourceContext *context)
 		return;
 	}
 
-	ReceiverConfig config;
-	config.address = context->address;
-	config.quality = context->quality;
-	config.want_video = context->quality != Quality::AudioOnly;
-	config.want_audio = context->want_audio;
-	config.want_alpha = context->want_alpha;
-
-	context->receiver = backend->create_receiver(config);
-	if (!context->receiver) {
-		obs_log(LOG_WARNING, "could not create %s receiver for '%s'", protocol_display_name(context->protocol),
-			context->address.c_str());
-		return;
-	}
-
 	context->feed_id =
 		FeedRegistry::instance().register_feed(context->protocol, FeedDirection::Receive, context->address);
 
 	context->running.store(true, std::memory_order_release);
 	context->thread = std::thread(receive_loop, context);
-
-	// A receiver starts with tally off, so re-publish whatever OBS already told us - the
-	// source may well have been on program before its settings changed.
-	publish_tally(context);
 }
 
 void source_activate(void *data)
 {
 	auto *context = static_cast<SourceContext *>(data);
 	context->on_program.store(true, std::memory_order_release);
-	publish_tally(context);
+	wake_receiver(context);
 }
 
 void source_deactivate(void *data)
 {
 	auto *context = static_cast<SourceContext *>(data);
 	context->on_program.store(false, std::memory_order_release);
-	publish_tally(context);
+	wake_receiver(context);
 }
 
 void source_show(void *data)
 {
 	auto *context = static_cast<SourceContext *>(data);
 	context->on_preview.store(true, std::memory_order_release);
-	publish_tally(context);
+	wake_receiver(context);
 }
 
 void source_hide(void *data)
 {
 	auto *context = static_cast<SourceContext *>(data);
 	context->on_preview.store(false, std::memory_order_release);
-	publish_tally(context);
+	wake_receiver(context);
 }
 
 const char *source_get_name(void *)
@@ -362,10 +440,15 @@ void source_update(void *data, obs_data_t *settings)
 	desired.want_audio = obs_data_get_bool(settings, kSettingAudio);
 	desired.want_alpha = obs_data_get_bool(settings, kSettingAlpha);
 
+	const char *hidden = obs_data_get_string(settings, kSettingHidden);
+	desired.hidden = strcmp(hidden, "low") == 0          ? HiddenBehavior::LowBandwidth
+			 : strcmp(hidden, "disconnect") == 0 ? HiddenBehavior::Disconnect
+							     : HiddenBehavior::Keep;
+
 	const bool unchanged = context->protocol == desired.protocol && context->address == desired.address &&
 			       context->quality == desired.quality && context->want_audio == desired.want_audio &&
-			       context->want_alpha == desired.want_alpha;
-	if (unchanged && context->receiver)
+			       context->want_alpha == desired.want_alpha && context->hidden == desired.hidden;
+	if (unchanged && context->thread.joinable())
 		return;
 
 	stop_receiving(context);
@@ -375,6 +458,7 @@ void source_update(void *data, obs_data_t *settings)
 	context->quality = desired.quality;
 	context->want_audio = desired.want_audio;
 	context->want_alpha = desired.want_alpha;
+	context->hidden = desired.hidden;
 
 	start_receiving(context);
 }
@@ -401,6 +485,7 @@ void source_defaults(obs_data_t *settings)
 	obs_data_set_default_string(settings, kSettingQuality, quality_id(Quality::Default));
 	obs_data_set_default_bool(settings, kSettingAudio, true);
 	obs_data_set_default_bool(settings, kSettingAlpha, false);
+	obs_data_set_default_string(settings, kSettingHidden, "keep");
 }
 
 /// Fills the source combo from the discovery registry, keeping whatever is currently
@@ -480,6 +565,14 @@ obs_properties_t *source_properties(void *data)
 
 	obs_properties_add_bool(properties, kSettingAudio, obs_module_text("Satellite.Source.Audio"));
 	obs_properties_add_bool(properties, kSettingAlpha, obs_module_text("Satellite.Source.Alpha"));
+
+	obs_property_t *hidden = obs_properties_add_list(properties, kSettingHidden,
+							 obs_module_text("Satellite.Source.Hidden"),
+							 OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_STRING);
+	obs_property_set_long_description(hidden, obs_module_text("Satellite.Source.Hidden.Hint"));
+	obs_property_list_add_string(hidden, obs_module_text("Satellite.Source.Hidden.Keep"), "keep");
+	obs_property_list_add_string(hidden, obs_module_text("Satellite.Source.Hidden.Low"), "low");
+	obs_property_list_add_string(hidden, obs_module_text("Satellite.Source.Hidden.Disconnect"), "disconnect");
 
 	return properties;
 }

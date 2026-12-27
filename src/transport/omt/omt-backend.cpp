@@ -290,14 +290,14 @@ public:
 			if (!fill_video_frame(*frame, captured.video))
 				obs_log(LOG_WARNING, "unsupported OMT codec 0x%08x",
 					static_cast<unsigned>(frame->Codec));
-			connected_ = true;
+			last_frame_ns_ = os_gettime_ns();
 			return captured;
 		}
 
 		case OMTFrameType_Audio: {
 			CapturedFrame captured(this, FrameType::Audio);
 			fill_audio_frame(*frame, captured.audio);
-			connected_ = true;
+			last_frame_ns_ = os_gettime_ns();
 			return captured;
 		}
 
@@ -321,7 +321,9 @@ public:
 		api_->receive_settally(instance_, &omt_tally);
 	}
 
-	bool connected() const override { return connected_; }
+	/// libomt has no connection query for a receiver, so a feed counts as connected while
+	/// media is arriving. A sender that has gone away stops counting within kStaleNs.
+	bool connected() const override { return last_frame_ns_ && os_gettime_ns() - last_frame_ns_ < kStaleNs; }
 
 	FeedStats stats() const override
 	{
@@ -342,7 +344,8 @@ private:
 	const OmtApi *api_ = nullptr;
 	omt_receive_t *instance_ = nullptr;
 	OMTFrameType frame_types_ = OMTFrameType_None;
-	bool connected_ = false;
+	static constexpr uint64_t kStaleNs = 2000000000;
+	uint64_t last_frame_ns_ = 0;
 	mutable uint64_t last_sample_ns_ = 0;
 };
 
