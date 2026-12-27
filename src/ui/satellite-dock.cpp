@@ -885,8 +885,19 @@ void SatelliteDock::applyAdvancedSettings()
 		backend->settings_changed();
 }
 
+void SatelliteDock::showEvent(QShowEvent *event)
+{
+	QWidget::showEvent(event);
+	refresh();
+}
+
 void SatelliteDock::refresh()
 {
+	// A closed or tabbed-away dock has nobody to read it, so the snapshots, the canvas
+	// enumeration and the label updates are skipped until it is shown again.
+	if (!isVisible())
+		return;
+
 	refreshRuntimeStatus();
 	refreshFeeds();
 	refreshSenders();

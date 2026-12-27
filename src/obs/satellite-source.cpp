@@ -219,9 +219,10 @@ void receive_loop(SourceContext *context)
 	// next omt_receive() on the same instance and frame type, and NDI needs an explicit
 	// free. obs_source_output_video/_audio both copy, so the frame must be released before
 	// the next capture - which is what letting it leave scope each iteration does.
+	// The format strings are only built when these change, not once per frame.
 	uint64_t last_stats_ns = 0;
-	std::string last_video_format;
-	std::string last_audio_format;
+	VideoFrame last_video;
+	AudioFrame last_audio;
 
 	while (context->running.load(std::memory_order_acquire)) {
 		CapturedFrame frame = context->receiver->capture(kCaptureTimeoutMs);
@@ -235,10 +236,13 @@ void receive_loop(SourceContext *context)
 
 			publish_video(context, frame.video);
 
-			std::string format = describe_video(frame.video);
-			if (format != last_video_format) {
-				FeedRegistry::instance().set_video_format(context->feed_id, format);
-				last_video_format = std::move(format);
+			const VideoFrame &video = frame.video;
+			if (video.width != last_video.width || video.height != last_video.height ||
+			    video.format != last_video.format || video.interlaced != last_video.interlaced ||
+			    video.framerate_num != last_video.framerate_num ||
+			    video.framerate_den != last_video.framerate_den) {
+				FeedRegistry::instance().set_video_format(context->feed_id, describe_video(video));
+				last_video = video;
 			}
 			break;
 		}
@@ -249,10 +253,11 @@ void receive_loop(SourceContext *context)
 
 			publish_audio(context, frame.audio);
 
-			std::string format = describe_audio(frame.audio);
-			if (format != last_audio_format) {
-				FeedRegistry::instance().set_audio_format(context->feed_id, format);
-				last_audio_format = std::move(format);
+			if (frame.audio.sample_rate != last_audio.sample_rate ||
+			    frame.audio.channels != last_audio.channels) {
+				FeedRegistry::instance().set_audio_format(context->feed_id,
+									  describe_audio(frame.audio));
+				last_audio = frame.audio;
 			}
 			break;
 		}

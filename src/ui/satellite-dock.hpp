@@ -125,6 +125,9 @@ class SatelliteDock : public QWidget {
 public:
 	explicit SatelliteDock(QWidget *parent = nullptr);
 
+protected:
+	void showEvent(QShowEvent *event) override;
+
 private slots:
 	void refresh();
 	void applyOutputSettings();

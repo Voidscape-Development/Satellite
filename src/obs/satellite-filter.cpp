@@ -84,8 +84,9 @@ void on_source_audio(void *param, obs_source_t *, const audio_data *data, bool m
 	auto *context = static_cast<FilterContext *>(param);
 
 	// send_audio is not read here: the callback is only registered when it is set, and
-	// this runs on the audio thread, outside the lock.
-	if (muted)
+	// this runs on the audio thread, outside the lock. Like the video, the audio is only
+	// worth copying and sending while somebody is receiving.
+	if (muted || !context->session.wanted())
 		return;
 
 	const audio_t *audio = obs_get_audio();
