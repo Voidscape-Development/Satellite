@@ -20,6 +20,8 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 
 #include <algorithm>
 
+#include <util/platform.h>
+
 namespace satellite {
 
 const char *feed_state_display_name(FeedState state)
@@ -119,6 +121,12 @@ void FeedRegistry::update_stats(uint64_t id, const FeedStats &stats)
 		return;
 
 	entry->snapshot.stats = stats;
+
+	const uint64_t now = os_gettime_ns();
+	if (entry->last_sample_ns && now - entry->last_sample_ns < kFeedHistoryIntervalNs)
+		return;
+	entry->last_sample_ns = now;
+
 	entry->history.push_back(stats.bitrate_mbps);
 	while (entry->history.size() > kFeedHistoryLength)
 		entry->history.pop_front();

@@ -42,8 +42,11 @@ enum class FeedState {
 
 const char *feed_state_display_name(FeedState state);
 
-/// How many bitrate samples the sparkline keeps per feed.
+/// How many bitrate samples the sparkline keeps per feed, and how far apart they are. Feeds
+/// report their counters at different rates, so the history is sampled on its own clock:
+/// every sparkline covers the same minute.
 constexpr size_t kFeedHistoryLength = 60;
+constexpr uint64_t kFeedHistoryIntervalNs = 1000000000;
 
 /// A snapshot of one feed, as shown in a Satellite window row.
 struct FeedSnapshot {
@@ -84,7 +87,8 @@ public:
 	void set_audio_format(uint64_t id, const std::string &format);
 	void set_tally(uint64_t id, const Tally &tally);
 
-	/// Records the current counters and appends one sample to the bitrate history.
+	/// Records the current counters and, once per kFeedHistoryIntervalNs, appends a sample
+	/// to the bitrate history.
 	void update_stats(uint64_t id, const FeedStats &stats);
 
 	std::vector<FeedSnapshot> snapshot() const;
@@ -101,6 +105,7 @@ private:
 	struct Entry {
 		FeedSnapshot snapshot;
 		std::deque<double> history;
+		uint64_t last_sample_ns = 0;
 	};
 
 	Entry *find(uint64_t id);

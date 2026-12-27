@@ -239,6 +239,9 @@ One `obs_source_info`, async video + audio. Properties:
   machine name) when mDNS is blocked
 - **Bandwidth / Quality** — Full / Preview (low bandwidth) / Audio only
 - **Audio** — enable, channel layout
+- **When not visible** — keep receiving (default) / low bandwidth / disconnect. Applied by
+  the receive thread, which owns the receiver, so showing or hiding a source never makes
+  the graphics thread wait on a network teardown
 - **Sync** — OBS buffering vs. source timestamps
 - **Advanced** — latency mode, alpha, hardware acceleration hints
 
@@ -328,7 +331,9 @@ names suggest, because in both protocols it is the *receiver* that reports tally
   /`deactivate` (program) and `show`/`hide` (visible anywhere, which includes the Studio
   Mode preview) source callbacks, so it is event-driven and nothing walks the scene graph on
   a timer. A source on program is also "showing", so preview is reported only when showing
-  and *not* active.
+  and *not* active. The callbacks only set flags and wake the receive thread, which makes
+  the call: it is the receiver's sole user, so it can also replace the receiver when a
+  hidden source drops to low bandwidth or disconnects (§7.1).
 - **Inbound, at our senders.** A Satellite sender polls `send_get_tally` /
   `omt_send_gettally` from its send thread to learn whether a downstream receiver has *us*
   on program, and surfaces it in the dock.
@@ -362,7 +367,7 @@ changes. This is the DistroAV-style "is the NDI library installed" affordance.
 | Connections | senders only |
 | Tally | program / preview indicators |
 | Conn | connections, for senders |
-| History | sparkline of bitrate over the last ~60 samples |
+| History | sparkline of bitrate over the last minute, one sample a second |
 
 Frame rate, codec time, peak bitrate and whether the bitrate is exact or measured go in each
 row's tooltip rather than in columns. A dock is narrow, and a column each for numbers people
