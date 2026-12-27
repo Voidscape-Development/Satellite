@@ -22,6 +22,8 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 #include "obs/sender-session.hpp"
 #include "transport/transport.hpp"
 
+#include <atomic>
+#include <memory>
 #include <mutex>
 #include <string>
 
@@ -58,9 +60,13 @@ constexpr float kRetrySeconds = 2.0f;
 struct FilterContext {
 	obs_source_t *filter = nullptr;
 
-	/// update() and destroy() arrive on the UI thread, the tick on the graphics thread, and
-	/// both start and stop things. Everything below is guarded by this.
+	/// Everything that starts or stops something runs on the UI thread: update(), destroy()
+	/// and the sync the tick asks for. The tick itself, on the graphics thread, only reads -
+	/// and only when it can take this without waiting. Everything below is guarded by it.
 	std::mutex mutex;
+
+	/// Set while a sync is on its way to the UI thread, so a tick asks for one at a time.
+	std::atomic<bool> sync_queued{false};
 
 	Protocol protocol = Protocol::NDI;
 	std::string name;
@@ -156,12 +162,17 @@ bool start_sending(FilterContext *context, obs_source_t *parent)
 	return true;
 }
 
+/// Rounded up to even: the view produces 4:2:0 video, which has no odd sizes.
+uint32_t even(uint32_t size)
+{
+	return (size + 1) & ~1u;
+}
+
 /// Brings the capture in line with whether anybody is receiving, and with the source's size.
 bool sync_capture(FilterContext *context, obs_source_t *parent)
 {
-	// Rounded up to even: the view produces 4:2:0 video, which has no odd sizes.
-	const uint32_t width = (obs_source_get_width(parent) + 1) & ~1u;
-	const uint32_t height = (obs_source_get_height(parent) + 1) & ~1u;
+	const uint32_t width = even(obs_source_get_width(parent));
+	const uint32_t height = even(obs_source_get_height(parent));
 
 	// A source with no size yet - a capture still waiting for its window, say - has
 	// nothing to send, and is looked at again on the next tick.
@@ -252,23 +263,31 @@ void filter_destroy(void *data)
 	delete context;
 }
 
-void filter_tick(void *data, float seconds)
+/// Whether anything is out of line with what it should be - the question the tick asks every
+/// frame, and so nothing here does more than read. The answers are sync()'s to act on.
+bool needs_sync(FilterContext *context, obs_source_t *parent)
 {
-	auto *context = static_cast<FilterContext *>(data);
+	const bool capturing = context->capture.active();
 
-	// If the UI thread is in the middle of an update, this tick has nothing to add - and
-	// the render thread never waits on it.
-	std::unique_lock<std::mutex> lock(context->mutex, std::try_to_lock);
-	if (!lock.owns_lock() || context->name.empty())
-		return;
+	if (obs_source_removed(parent))
+		return capturing || context->session.running();
+	if (!context->session.running())
+		return true;
 
-	if (context->retry_in > 0.0f) {
-		context->retry_in -= seconds;
-		return;
-	}
+	const uint32_t width = even(obs_source_get_width(parent));
+	const uint32_t height = even(obs_source_get_height(parent));
 
-	obs_source_t *parent = obs_filter_get_parent(context->filter);
-	if (!parent)
+	if (!context->session.wanted() || width == 0 || height == 0)
+		return capturing;
+	return !capturing || width != context->width || height != context->height;
+}
+
+/// Starts, stops or resizes whatever needs_sync found out of line. UI thread, lock held.
+void sync(FilterContext *context, obs_source_t *parent)
+{
+	// Either can have changed while the request was on its way here; the next tick asks
+	// again with whatever is true by then.
+	if (context->name.empty() || obs_filter_get_parent(context->filter) != parent)
 		return;
 
 	// The view holds a reference to the source it renders. Once the source has been
@@ -281,6 +300,66 @@ void filter_tick(void *data, float seconds)
 	const bool ok = (context->session.running() || start_sending(context, parent)) && sync_capture(context, parent);
 	if (!ok)
 		context->retry_in = kRetrySeconds;
+}
+
+/// A sync on its way from the tick to the UI thread. Weak references, because either source
+/// can be gone by the time it arrives.
+struct SyncRequest {
+	obs_weak_source_t *filter;
+	obs_weak_source_t *parent;
+};
+
+void run_sync(void *param)
+{
+	const std::unique_ptr<SyncRequest> request(static_cast<SyncRequest *>(param));
+
+	obs_source_t *filter = obs_weak_source_get_source(request->filter);
+	obs_source_t *parent = obs_weak_source_get_source(request->parent);
+	obs_weak_source_release(request->filter);
+	obs_weak_source_release(request->parent);
+
+	// Holding the filter is what keeps its context alive, so the context is only touched
+	// inside this block and the lock is dropped before the reference is.
+	if (filter) {
+		auto *context = static_cast<FilterContext *>(obs_obj_get_data(filter));
+		context->sync_queued.store(false);
+
+		if (parent) {
+			std::lock_guard<std::mutex> lock(context->mutex);
+			sync(context, parent);
+		}
+	}
+
+	obs_source_release(parent);
+	obs_source_release(filter);
+}
+
+/// Runs on the graphics thread every frame, so it only looks. Starting and stopping a capture
+/// creates and destroys a view, a video output and its thread, and waits on them; done here
+/// that would hold up the render of every frame OBS produces, so it is handed to the UI
+/// thread instead - where the Program, Preview and canvas senders do the same work.
+void filter_tick(void *data, float seconds)
+{
+	auto *context = static_cast<FilterContext *>(data);
+
+	// If the UI thread is in the middle of an update or a sync, this tick has nothing to
+	// add - and the render thread never waits on it.
+	std::unique_lock<std::mutex> lock(context->mutex, std::try_to_lock);
+	if (!lock.owns_lock() || context->name.empty())
+		return;
+
+	if (context->retry_in > 0.0f) {
+		context->retry_in -= seconds;
+		return;
+	}
+
+	obs_source_t *parent = obs_filter_get_parent(context->filter);
+	if (!parent || !needs_sync(context, parent) || context->sync_queued.exchange(true))
+		return;
+
+	obs_queue_task(OBS_TASK_UI, run_sync,
+		       new SyncRequest{obs_source_get_weak_source(context->filter), obs_source_get_weak_source(parent)},
+		       false);
 }
 
 /// Pass-through: the filter publishes the source on the network, it does not alter what OBS

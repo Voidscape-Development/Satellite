@@ -258,6 +258,11 @@ than of the canvas (rounded up to even dimensions), and restarted when that size
 720p camera on a 4K canvas is a 720p feed and costs a 720p render. The view holds a reference
 to the source, so the filter drops it as soon as the source is removed.
 
+The filter's tick runs on the graphics thread every frame and only *looks*: when the sender,
+the capture or its size is out of line, it queues a sync to the UI thread, which does the
+starting and stopping. Creating or destroying the view and its output waits on other
+threads, and done in the tick that would delay every frame OBS renders.
+
 ### 7.3 Program / Preview output
 
 An `obs_output_info` plus frontend wiring, configured from the Satellite window rather than
